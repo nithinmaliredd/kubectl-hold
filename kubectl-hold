@@ -36,6 +36,15 @@ create_hold() {
 
   mkdir -p "$HOLD_DIR"
 
+  # check if already held
+  for f in "$HOLD_DIR"/*.json; do
+    [ -f "$f" ] || continue
+    if grep -q "\"resource\": \"$resource\"" "$f" && grep -q '"status": "active"' "$f"; then
+      echo "Already held: $resource"
+      return 0
+    fi
+  done
+
   kubectl annotate "$kind" "$name" -n "$NAMESPACE" \
     "kustomize.toolkit.fluxcd.io/reconcile=disabled" --overwrite
 
