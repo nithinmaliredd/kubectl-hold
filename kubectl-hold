@@ -1,0 +1,181 @@
+#!/bin/bash
+# kubectl-hold: incident-bound hold management for Kubernetes resources
+# Prevents GitOps and Terraform from reverting emergency changes during incidents.
+# Usage: kubectl hold create|status|release|gate
+
+set -euo pipefail
+
+HOLD_DIR="${KUBECTL_HOLD_DIR:-${HOME}/.kubectl-hold}"
+NAMESPACE="${KUBECTL_HOLD_NS:-default}"
+
+usage() {
+  cat << EOF
+Usage: kubectl hold <command> [options]
+
+Commands:
+  create <kind/name>    Hold a resource during an incident
+  status                Show active holds
+  release <kind/name>   Release a hold (runs clean-plan check first)
+  gate                  Evaluate Terraform gate against active holds
+
+Options:
+  -n, --namespace NS    Target namespace (default: $NAMESPACE)
+
+Examples:
+  kubectl hold create deployment/podinfo -n podinfo
+  kubectl hold status
+  kubectl hold release deployment/podinfo -n podinfo
+  kubectl hold gate
+EOF
+}
+
+create_hold() {
+  local resource="$1"
+  local kind="${resource%%/*}"
+  local name="${resource##*/}"
+
+  mkdir -p "$HOLD_DIR"
+
+  kubectl annotate "$kind" "$name" -n "$NAMESPACE" \
+    "kustomize.toolkit.fluxcd.io/reconcile=disabled" --overwrite
+
+  local record_id="hold_$(date +%s)"
+  cat > "$HOLD_DIR/${record_id}.json" << EOF
+{
+  "id": "$record_id",
+  "resource": "$resource",
+  "namespace": "$NAMESPACE",
+  "created": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "status": "active"
+}
+EOF
+
+  echo "Hold created: $resource in $NAMESPACE"
+  echo "Record: $HOLD_DIR/${record_id}.json"
+  echo ""
+  echo "Now apply your emergency change, e.g.:"
+  echo "  kubectl scale $kind $name -n $NAMESPACE --replicas=5"
+}
+
+show_status() {
+  if [ ! -d "$HOLD_DIR" ] || [ -z "$(ls -A "$HOLD_DIR" 2>/dev/null)" ]; then
+    echo "No active holds."
+    return
+  fi
+
+  echo "Active holds:"
+  echo "---"
+  for f in "$HOLD_DIR"/*.json; do
+    [ -f "$f" ] || continue
+    local status resource ns created
+    status=$(grep -o '"status": "[^"]*"' "$f" | cut -d'"' -f4)
+    resource=$(grep -o '"resource": "[^"]*"' "$f" | cut -d'"' -f4)
+    ns=$(grep -o '"namespace": "[^"]*"' "$f" | cut -d'"' -f4)
+    created=$(grep -o '"created": "[^"]*"' "$f" | cut -d'"' -f4)
+
+    if [ "$status" = "active" ]; then
+      echo "  $resource  ns=$ns  since=$created"
+    fi
+  done
+}
+
+release_hold() {
+  local resource="$1"
+  local kind="${resource%%/*}"
+  local name="${resource##*/}"
+
+  echo "Running clean-plan check..."
+  if command -v terraform > /dev/null 2>&1; then
+    local plan_exit=0
+    terraform plan -detailed-exitcode -no-color > /dev/null 2>&1 || plan_exit=$?
+
+    if [ "$plan_exit" -eq 0 ]; then
+      echo "Clean plan confirmed. Releasing hold."
+    elif [ "$plan_exit" -eq 2 ]; then
+      echo "WARNING: Terraform plan shows pending changes."
+      echo "Release anyway? (y/N)"
+      read -r confirm
+      if [ "$confirm" != "y" ]; then
+        echo "Hold kept. Backport your changes first."
+        return 1
+      fi
+    fi
+  else
+    echo "terraform not found, skipping plan check."
+  fi
+
+  kubectl annotate "$kind" "$name" -n "$NAMESPACE" \
+    "kustomize.toolkit.fluxcd.io/reconcile-"
+
+  for f in "$HOLD_DIR"/*.json; do
+    [ -f "$f" ] || continue
+    if grep -q "\"resource\": \"$resource\"" "$f" && grep -q '"status": "active"' "$f"; then
+      sed -i 's/"status": "active"/"status": "released"/' "$f"
+      echo "Hold released: $resource"
+      return
+    fi
+  done
+
+  echo "No active hold found for $resource"
+}
+
+evaluate_gate() {
+  if [ ! -d "$HOLD_DIR" ] || [ -z "$(ls -A "$HOLD_DIR" 2>/dev/null)" ]; then
+    echo "No active holds. Gate: ALLOW"
+    return 0
+  fi
+
+  local held=0
+  for f in "$HOLD_DIR"/*.json; do
+    [ -f "$f" ] || continue
+    if grep -q '"status": "active"' "$f"; then
+      held=1
+      local resource
+      resource=$(grep -o '"resource": "[^"]*"' "$f" | cut -d'"' -f4)
+      echo "Active hold: $resource"
+    fi
+  done
+
+  if [ "$held" -eq 0 ]; then
+    echo "No active holds. Gate: ALLOW"
+    return 0
+  fi
+
+  if command -v terraform > /dev/null 2>&1; then
+    local plan_exit=0
+    terraform plan -detailed-exitcode -no-color > /dev/null 2>&1 || plan_exit=$?
+
+    if [ "$plan_exit" -eq 2 ]; then
+      echo "Gate: BLOCK (pending changes while holds active)"
+      return 1
+    elif [ "$plan_exit" -eq 0 ]; then
+      echo "Gate: ALLOW (no pending changes)"
+      return 0
+    else
+      echo "Gate: BLOCK (plan error, fail closed)"
+      return 1
+    fi
+  else
+    echo "Gate: BLOCK (terraform not available, fail closed)"
+    return 1
+  fi
+}
+
+# Parse namespace flag
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--namespace) NAMESPACE="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+
+COMMAND="${1:-}"
+shift || true
+
+case "$COMMAND" in
+  create)  create_hold "${1:?Usage: kubectl hold create <kind/name>}" ;;
+  status)  show_status ;;
+  release) release_hold "${1:?Usage: kubectl hold release <kind/name>}" ;;
+  gate)    evaluate_gate ;;
+  *)       usage ;;
+esac
