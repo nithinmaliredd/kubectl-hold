@@ -93,6 +93,22 @@ release_hold() {
   local kind="${resource%%/*}"
   local name="${resource##*/}"
 
+  # check hold exists
+  local found=0
+  if [ -d "$HOLD_DIR" ]; then
+    for f in "$HOLD_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      if grep -q "\"resource\": \"$resource\"" "$f" && grep -q '"status": "active"' "$f"; then
+        found=1
+        break
+      fi
+    done
+  fi
+  if [ "$found" -eq 0 ]; then
+    echo "No active hold for $resource"
+    return 1
+  fi
+
   echo "Running clean-plan check..."
   if command -v terraform > /dev/null 2>&1; then
     local plan_exit=0
